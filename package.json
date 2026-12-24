@@ -1,6 +1,6 @@
 {
   "name": "wagtail-js",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Wagtail JavaScript SDK",
   "author": "Peng Boris <peng@traleor.com>",
   "license": "MIT",
