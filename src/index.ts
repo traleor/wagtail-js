@@ -3,7 +3,29 @@
  */
 export * from "@/lib";
 export * from "@/types";
-import { FetchError, fetchContent } from "@/lib";
+import { FetchError } from "@/lib/fetch";
+import { fetchContent } from "@/lib/cms";
+import { apiRequest, createRequestContext, RequestContext } from "@/lib/request";
+import {
+  createDocumentsResource,
+  createImagesResource,
+  createLocalesResource,
+  createMediaResource,
+  createPagesResource,
+  createRedirectsResource,
+  createSchemaResource,
+  createSitesResource,
+  createSnippetsResource,
+  DocumentsResource,
+  ImagesResource,
+  LocalesResource,
+  MediaResource,
+  PagesResource,
+  RedirectsResource,
+  SchemaResource,
+  SitesResource,
+  SnippetsResource,
+} from "@/lib/resources";
 import {
   ClientOptions,
   CMSContent,
@@ -12,22 +34,35 @@ import {
   CMSMediaMeta,
   CMSQueries,
   NotFoundContents,
+  RequestOptions,
+  WhoAmI,
 } from "@/types";
+import { pickListLookupQueries } from "@/utils";
 
 /**
- * Class representing a client for fetching CMS content.
+ * Class representing a Wagtail CMS API client.
  */
 export class CMSClient {
   private baseURL: string;
   private mediaBaseURL?: string;
   private apiPath: string;
+  private apiVersion: 2 | 3;
   private headers?: HeadersInit;
   private cache: RequestCache;
+  private ctx: RequestContext;
+
+  readonly pages: PagesResource;
+  readonly images: ImagesResource;
+  readonly documents: DocumentsResource;
+  readonly media: MediaResource;
+  readonly snippets: SnippetsResource;
+  readonly redirects: RedirectsResource;
+  readonly sites: SitesResource;
+  readonly locales: LocalesResource;
+  readonly schema: SchemaResource;
 
   /**
    * Checks if a string ends with a '/'.
-   * @param {string} str - The string to check.
-   * @returns {boolean} True if the string ends with '/', false otherwise.
    */
   private endsWithSlash(str: string): boolean {
     return str.endsWith("/");
@@ -35,46 +70,62 @@ export class CMSClient {
 
   /**
    * Creates an instance of CMSClient.
-   * @param {ClientOptions} options - Options for configuring the client.
-   * @param {string} options.baseURL - The base URL of the CMS.
-   * @param {string} options.mediaBaseURL - The base URL of the CMS media (e.g., images, documents) for constructing media URLs.
-   * @param {string} options.apiPath - The path to the CMS API.
-   * @param {HeadersInit} [options.headers] - Additional headers to include in the request.
-   * @param {RequestCache} [options.cache] - The caching strategy to use for the request.
-   * @memberof CMSClient
-   * @example
-   * const client = new CMSClient({
-   *  baseURL: "https://example.com",
-   * apiPath: "/api/v2",
-   * headers: {},
-   * cache: "force-cache",
-   * });
-   *
+   * v3 is the default. Pass `apiVersion: 2` or an `apiPath` containing `/v2` to use the legacy API.
    */
   constructor(options: ClientOptions) {
     if (
       this.endsWithSlash(options.baseURL) ||
-      this.endsWithSlash(options.apiPath) ||
+      (options.apiPath && this.endsWithSlash(options.apiPath)) ||
       (options.mediaBaseURL && this.endsWithSlash(options.mediaBaseURL))
     ) {
       throw new Error('baseURL, mediaBaseURL or apiPath must not end with "/"');
     }
-    this.baseURL = options.baseURL;
+
+    this.ctx = createRequestContext(options);
+    this.baseURL = this.ctx.baseURL;
     this.mediaBaseURL = options.mediaBaseURL;
-    this.apiPath = options.apiPath;
+    this.apiPath = this.ctx.apiPath;
+    this.apiVersion = this.ctx.apiVersion;
     this.headers = options.headers;
-    this.cache = options.cache || "force-cache";
+    this.cache = this.ctx.cache;
+
+    this.pages = createPagesResource(this.ctx);
+    this.images = createImagesResource(this.ctx);
+    this.documents = createDocumentsResource(this.ctx);
+    this.media = createMediaResource(this.ctx);
+    this.snippets = createSnippetsResource(this.ctx);
+    this.redirects = createRedirectsResource(this.ctx);
+    this.sites = createSitesResource(this.ctx);
+    this.locales = createLocalesResource(this.ctx);
+    this.schema = createSchemaResource(this.ctx);
+  }
+
+  private callOptions(
+    headers?: HeadersInit,
+    cache?: RequestCache
+  ): RequestOptions {
+    return {
+      headers,
+      cache,
+    };
+  }
+
+  private notFound(message: string, data: unknown): NotFoundContents {
+    return { message, data };
+  }
+
+  private handleLookupError(
+    error: unknown,
+    notFoundMessage: string
+  ): NotFoundContents {
+    if (error instanceof FetchError && error.code !== "UNEXPECTED_ERROR") {
+      return this.notFound(notFoundMessage, error);
+    }
+    return this.notFound("An unknown error occurred:", error);
   }
 
   /**
    * Fetches CMS content using the provided parameters and handles response and error cases.
-   *
-   * @async
-   * @param {CMSContentPath} content - The type of CMS content to fetch.
-   * @param {CMSQueries} [queries] - Optional queries to filter the content.
-   * @param {HeadersInit} [headers] - Additional headers to include in the request.
-   * @param {RequestCache} [cache] - The caching strategy to use for the request.
-   * @returns {Promise<CMSContents | CMSContent>} A Promise that resolves with the parsed JSON response data.
    */
   public async fetchContent(
     content: CMSContentPath,
@@ -87,20 +138,15 @@ export class CMSClient {
       this.apiPath,
       content,
       queries,
-      headers || this.headers,
-      cache || this.cache
+      headers || this.ctx.headers,
+      cache || this.cache,
+      this.apiVersion
     );
   }
 
   /**
-   * Fetches a single page based on its ID or slug, handling response and error cases.
-   *
-   * @async
-   * @param {number | string} idOrSlug - The ID (number) or slug (string) of the page to fetch.
-   * @param {CMSQueries} [queries] - Optional queries to filter the content.
-   * @param {HeadersInit} [headers] - Additional headers to include in the request.
-   * @param {RequestCache} [cache] - The caching strategy to use for the request.
-   * @returns {Promise<CMSContent | NotFoundContents>} A Promise that resolves with the page content or a "not found" response.
+   * Fetches a single page based on its ID or slug.
+   * On v3, slug lookup lists matching pages then loads the detail payload.
    */
   public async fetchPage(
     idOrSlug: number | string,
@@ -108,59 +154,39 @@ export class CMSClient {
     headers?: HeadersInit,
     cache?: RequestCache
   ): Promise<CMSContent | NotFoundContents> {
-    const contentType = "pages";
+    const options = this.callOptions(headers, cache);
 
     if (typeof idOrSlug === "string") {
-      const response = (await this.fetchContent(
-        contentType,
-        { slug: idOrSlug, ...queries },
-        headers,
-        cache
-      )) as CMSContents;
-
-      if (response?.items && response.items.length > 0) {
-        const page: CMSContent = response.items[0];
-        return page;
-      } else {
-        return {
-          message: "Page not found",
-          data: response as CMSContents,
-        };
-      }
-    } else {
       try {
-        return (await this.fetchContent(
-          `${contentType}/${idOrSlug}`,
-          queries,
-          headers,
-          cache
-        )) as CMSContent;
-      } catch (error) {
-        if (error instanceof FetchError) {
-          return {
-            message: "Page not found",
-            data: error,
-          };
-        } else {
-          console.error("An unknown error occurred:", error);
-          return {
-            message: "An unknown error occurred:",
-            data: error,
-          };
+        const listQueries =
+          this.apiVersion === 3
+            ? pickListLookupQueries(idOrSlug, queries)
+            : { slug: idOrSlug, ...queries };
+        const response = await this.pages.list(listQueries, options);
+
+        if (response?.items && response.items.length > 0) {
+          const page = response.items[0];
+          if (this.apiVersion === 3) {
+            return await this.pages.get(page.id, queries, options);
+          }
+          return page;
         }
+
+        return this.notFound("Page not found", response);
+      } catch (error) {
+        return this.handleLookupError(error, "Page not found");
       }
+    }
+
+    try {
+      return await this.pages.get(idOrSlug, queries, options);
+    } catch (error) {
+      return this.handleLookupError(error, "Page not found");
     }
   }
 
   /**
-   * Fetches a single image based on its ID or slug, handling response and error cases.
-   *
-   * @async
-   * @param {number} id - The ID of the image to fetch.
-   * @param {CMSQueries} [queries] - Optional queries to filter the content.
-   * @param {HeadersInit} [headers] - Additional headers to include in the request.
-   * @param {RequestCache} [cache] - The caching strategy to use for the request.
-   * @returns {Promise<CMSContent | NotFoundContents>} A Promise that resolves with the image content or a "not found" response.
+   * Fetches a single image based on its ID.
    */
   public async fetchImage(
     id: number,
@@ -168,39 +194,19 @@ export class CMSClient {
     headers?: HeadersInit,
     cache?: RequestCache
   ): Promise<CMSContent | NotFoundContents> {
-    const contentType = "images";
     try {
-      return (await this.fetchContent(
-        `${contentType}/${id}`,
+      return await this.images.get(
+        id,
         queries,
-        headers,
-        cache
-      )) as CMSContent;
+        this.callOptions(headers, cache)
+      );
     } catch (error) {
-      if (error instanceof FetchError) {
-        return {
-          message: "Image not found",
-          data: error,
-        };
-      } else {
-        console.error("An unknown error occurred:", error);
-        return {
-          message: "An unknown error occurred:",
-          data: error,
-        };
-      }
+      return this.handleLookupError(error, "Image not found");
     }
   }
 
   /**
-   * Fetches a single document based on its ID or slug, handling response and error cases.
-   *
-   * @async
-   * @param {number} id - The ID of the document to fetch.
-   * @param {CMSQueries} [queries] - Optional queries to filter the content.
-   * @param {HeadersInit} [headers] - Additional headers to include in the request.
-   * @param {RequestCache} [cache] - The caching strategy to use for the request.
-   * @returns {Promise<CMSContent | NotFoundContents>} A Promise that resolves with the document content or a "not found" response.
+   * Fetches a single document based on its ID.
    */
   public async fetchDocument(
     id: number,
@@ -208,118 +214,110 @@ export class CMSClient {
     headers?: HeadersInit,
     cache?: RequestCache
   ): Promise<CMSContent | NotFoundContents> {
-    const contentType = "documents";
     try {
-      return (await this.fetchContent(
-        `${contentType}/${id}`,
+      return await this.documents.get(
+        id,
         queries,
-        headers,
-        cache
-      )) as CMSContent;
+        this.callOptions(headers, cache)
+      );
     } catch (error) {
-      if (error instanceof FetchError) {
-        return {
-          message: "Document not found",
-          data: error,
-        };
-      } else {
-        console.error("An unknown error occurred:", error);
-        return {
-          message: "An unknown error occurred:",
-          data: error,
-        };
-      }
+      return this.handleLookupError(error, "Document not found");
     }
   }
 
   /**
-   * Fetches all pages based on the provided queries, handling response and error cases.
-   *
-   * @async
-   * @param {CMSQueries} [queries] - Optional queries to filter the content.
-   * @param {HeadersInit} [headers] - Additional headers to include in the request.
-   * @param {RequestCache} [cache] - The caching strategy to use for the request.
-   * @returns {Promise<CMSContents>} A Promise that resolves with the list of pages.
+   * Fetches a single media item based on its ID.
+   */
+  public async fetchMedia(
+    id: number,
+    queries?: CMSQueries,
+    headers?: HeadersInit,
+    cache?: RequestCache
+  ): Promise<CMSContent | NotFoundContents> {
+    try {
+      return await this.media.get(id, queries, this.callOptions(headers, cache));
+    } catch (error) {
+      return this.handleLookupError(error, "Media not found");
+    }
+  }
+
+  /**
+   * Fetches pages based on the provided queries.
    */
   public async fetchPages(
     queries?: CMSQueries,
     headers?: HeadersInit,
     cache?: RequestCache
   ): Promise<CMSContents> {
-    return (await this.fetchContent(
-      "pages",
-      queries,
-      headers,
-      cache
-    )) as CMSContents;
+    return await this.pages.list(queries, this.callOptions(headers, cache));
   }
 
   /**
-   * Fetches all images based on the provided queries, handling response and error cases.
-   *
-   * @async
-   * @param {CMSQueries} [queries] - Optional queries to filter the content.
-   * @param {HeadersInit} [headers] - Additional headers to include in the request.
-   * @param {RequestCache} [cache] - The caching strategy to use for the request.
-   * @returns {Promise<CMSContents>} A Promise that resolves with the list of images.
+   * Fetches images based on the provided queries.
    */
   public async fetchImages(
     queries?: CMSQueries,
     headers?: HeadersInit,
     cache?: RequestCache
   ): Promise<CMSContents> {
-    return (await this.fetchContent(
-      "images",
-      queries,
-      headers,
-      cache
-    )) as CMSContents;
+    return await this.images.list(queries, this.callOptions(headers, cache));
   }
 
   /**
-   * Fetches all documents based on the provided queries, handling response and error cases.
-   *
-   * @async
-   * @param {CMSQueries} [queries] - Optional queries to filter the content.
-   * @param {HeadersInit} [headers] - Additional headers to include in the request.
-   * @param {RequestCache} [cache] - The caching strategy to use for the request.
-   * @returns {Promise<CMSContents>} A Promise that resolves with the list of documents.
+   * Fetches documents based on the provided queries.
    */
   public async fetchDocuments(
     queries?: CMSQueries,
     headers?: HeadersInit,
     cache?: RequestCache
   ): Promise<CMSContents> {
-    return (await this.fetchContent(
-      "documents",
-      queries,
-      headers,
-      cache
-    )) as CMSContents;
+    return await this.documents.list(queries, this.callOptions(headers, cache));
   }
 
   /**
-   * Contructs the URL for a media item based on its type.
-   * @param {CMSMediaMeta} media - The media item to construct the URL for.
-   * Images: the download_url property is a relative URL, so we need to prepend the baseURL.
-   * i.e this.baseURL + media.download_url
-   * Documents: the download_url property is an absolute URL, so we need to extract the pathname.
-   * i.e. this.baseURL + new URL(media.download_url).pathname
-   * @returns {string} The URL for the media item.
+   * Fetches media items based on the provided queries.
+   * Uses `medias` on v2 and `media` on v3.
+   */
+  public async fetchMedias(
+    queries?: CMSQueries,
+    headers?: HeadersInit,
+    cache?: RequestCache
+  ): Promise<CMSContents> {
+    return await this.media.list(queries, this.callOptions(headers, cache));
+  }
+
+  /**
+   * Returns the current API user for a bearer token. Requires API v3.
+   */
+  public async whoami(
+    headers?: HeadersInit,
+    cache?: RequestCache
+  ): Promise<WhoAmI> {
+    if (this.apiVersion !== 3) {
+      throw new Error("whoami requires API v3");
+    }
+    return apiRequest(this.ctx, "GET", "whoami", this.callOptions(headers, cache));
+  }
+
+  /**
+   * Constructs the URL for a media item.
+   * Relative download URLs are joined to mediaBaseURL or baseURL.
+   * Absolute download URLs keep their path and use the configured media origin.
    */
   public getMediaSrc(media: CMSMediaMeta): string {
     const baseUrl = this.mediaBaseURL || this.baseURL;
-    // Regular expression to match HTTP URLs
-    const httpUrlPattern = /^(https?):\/\/[^\s/$.?#].[^\s]*$/i;
+    const downloadUrl = media.download_url || "";
 
-    // Check if download_url matches the HTTP URL pattern
-    if (httpUrlPattern.test(media.download_url)) {
-      // If it's a valid HTTP URL, use it
-      return `${baseUrl}${new URL(media.download_url).pathname}`;
-    } else {
-      // If it doesn't look like an HTTP URL, use it as is
-      console.warn("Invalid HTTP URL:", media.download_url);
-      return baseUrl + media.download_url;
+    try {
+      const parsed = new URL(downloadUrl);
+      return `${baseUrl}${parsed.pathname}${parsed.search}`;
+    } catch {
+      if (!downloadUrl) {
+        return baseUrl;
+      }
+      return downloadUrl.startsWith("/")
+        ? `${baseUrl}${downloadUrl}`
+        : `${baseUrl}/${downloadUrl}`;
     }
   }
 }

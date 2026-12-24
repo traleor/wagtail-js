@@ -1,79 +1,169 @@
+import { ProblemDetail } from "@/types";
+
 export class FetchError extends Error {
-  constructor(message: string, public code: string) {
+  constructor(
+    message: string,
+    public code: string,
+    public status?: number,
+    public body?: unknown
+  ) {
     super(message);
     this.name = "FetchError";
   }
 }
 
+export type HttpMethod =
+  | "GET"
+  | "POST"
+  | "PUT"
+  | "DELETE"
+  | "PATCH"
+  | "HEAD";
+
+function isFormData(data: unknown): data is FormData {
+  return typeof FormData !== "undefined" && data instanceof FormData;
+}
+
+function headersToObject(headers?: HeadersInit): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!headers) {
+    return result;
+  }
+  new Headers(headers).forEach((value, key) => {
+    result[key] = value;
+  });
+  return result;
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const target = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === target);
+}
+
+async function parseResponseBody(response: Response): Promise<unknown> {
+  if (response.status === 204 || response.status === 205) {
+    return undefined;
+  }
+
+  const contentType = response.headers?.get?.("content-type") || "";
+  const text =
+    typeof response.text === "function" ? await response.text() : "";
+
+  if (!text) {
+    if (typeof response.json === "function" && !contentType) {
+      try {
+        return await response.json();
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  if (
+    contentType.includes("application/json") ||
+    contentType.includes("application/problem+json") ||
+    text.startsWith("{") ||
+    text.startsWith("[")
+  ) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  }
+
+  if (typeof response.json === "function" && !contentType) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  }
+
+  return text;
+}
+
+function problemMessage(status: number, body: unknown): string {
+  if (body && typeof body === "object") {
+    const problem = body as Partial<ProblemDetail> & { message?: string };
+    if (problem.detail) {
+      return problem.detail;
+    }
+    if (problem.title) {
+      return problem.title;
+    }
+    if (problem.message) {
+      return problem.message;
+    }
+  }
+  if (typeof body === "string" && body) {
+    return body;
+  }
+  return `Request failed with status ${status}`;
+}
+
 /**
  * Performs an HTTP request using the Fetch API and handles response and error cases.
- *
- * @param {string} method - The HTTP method for the request (e.g., 'GET', 'POST', 'PUT').
- * @param {RequestInfo | URL} url - The URL or Request object to send the request to.
- * @param {any} data - The data to include in the request body (used for non-GET requests).
- * @param {HeadersInit} [headers] - Additional headers to include in the request.
- * @param {RequestCache} [cache='force-cache'] - The caching strategy to use for the request.
- * @returns {Promise<any>} A Promise that resolves with the parsed JSON response data.
- * @throws {FetchError} When the request fails or an unexpected error occurs.
- *
- * @example
- * // Example usage:
- * const method = 'GET';
- * const url = 'https://api.example.com/cms';
- * const data = { key: 'value' };
- * const headers = { Authorization: 'Bearer token' };
- * const cache = 'no-cache';
- *
- * try {
- *   const response = await fetchRequest(method, url, data, headers, cache);
- *   console.log('Response data:', response);
- * } catch (error) {
- *   if (error instanceof FetchError) {
- *     if (error.code === 'REQUEST_FAILED') {
- *       console.error('Request failed:', error.message);
- *       // Handle request failure
- *     } else if (error.code === 'UNEXPECTED_ERROR') {
- *       console.error('Unexpected error:', error.message);
- *       // Handle unexpected error
- *     }
- *   } else {
- *     console.error('An unknown error occurred:', error);
- *   }
- * }
  */
 export const fetchRequest = async (
-  method: "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD",
+  method: HttpMethod,
   url: RequestInfo | URL,
-  data: any,
+  data?: unknown,
   headers?: HeadersInit,
   cache: RequestCache = "force-cache"
 ): Promise<any> => {
   try {
-    const response = await fetch(url, {
+    const requestHeaders = headersToObject(headers);
+    const init: RequestInit = {
       cache,
       method,
-      headers,
-      ...(method !== "GET" && { body: JSON.stringify(data) }),
-    });
+      headers: requestHeaders,
+    };
+
+    if (method !== "GET" && method !== "HEAD" && data !== undefined && data !== null) {
+      if (isFormData(data)) {
+        init.body = data;
+      } else {
+        if (!hasHeader(requestHeaders, "content-type")) {
+          requestHeaders["Content-Type"] = "application/json";
+        }
+        init.body = JSON.stringify(data);
+        init.headers = requestHeaders;
+      }
+    }
+
+    const response = await fetch(url, init);
 
     if (!response.ok) {
+      let body: unknown;
+      try {
+        body = await parseResponseBody(response);
+      } catch {
+        body = undefined;
+      }
+      const status = response.status ?? 0;
       throw new FetchError(
-        `Request failed with response: ${JSON.stringify(response, null, 2)}`,
-        "REQUEST_FAILED"
+        problemMessage(status, body),
+        "REQUEST_FAILED",
+        status,
+        body
       );
     }
 
-    return await response.json();
+    if (response.status === 204 || response.status === 205) {
+      return undefined;
+    }
+
+    // Older tests mock `{ ok, json }` without text(). Prefer json() when text is absent.
+    if (typeof response.text !== "function" && typeof response.json === "function") {
+      return await response.json();
+    }
+
+    return await parseResponseBody(response);
   } catch (error) {
-    console.group("FETCH_REQUEST_ERROR");
-    console.log("method: ", method);
-    console.log("url: ", url);
-    console.log("data: ", data);
-    console.log("headers: ", headers);
-    console.log("error: ", error);
-    console.groupEnd();
     if (error instanceof FetchError) {
-      throw error; // Re-throw the custom FetchError
+      throw error;
     }
 
     throw new FetchError("An unexpected error occurred", "UNEXPECTED_ERROR");
